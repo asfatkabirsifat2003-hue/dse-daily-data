@@ -1,0 +1,112 @@
+name: Update DSE data
+
+# Runs here because GitHub Actions minutes are free on public repositories.
+# The engine is checked out from the private repo dse-daily at run time. This repo's logs are public, so the
+# engine's output goes to a file, and the state kept between runs is encrypted before it is cached.
+# Secrets: CODE_READ_TOKEN (fine-grained, dse-daily only, Contents: read), DSE_APP_PASSWORD, DSE_GUEST_PASSWORD.
+on:
+  schedule:
+    # Times are UTC. Dhaka = UTC+6. Sunday-Thursday only.
+    - cron: "*/10 4-7 * * 0-4"        # 10:00-13:50 Dhaka: every 10 minutes
+    - cron: "0,10,20,30 8 * * 0-4"    # 14:00-14:30 Dhaka: to the close
+    - cron: "45 9 * * 0-4"            # 15:45 Dhaka: the day's archive
+    - cron: "30 11 * * 0-4"           # 17:30 Dhaka: backup run
+  workflow_dispatch:
+
+concurrency:
+  group: dse-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the engine (private)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/dse-daily
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          path: engine
+          persist-credentials: false
+
+      - name: Get the published data
+        uses: actions/checkout@v4
+        with:
+          path: pub
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install
+        run: pip install -q -r engine/requirements.txt
+
+      - name: Get the saved state (encrypted)
+        uses: actions/cache/restore@v4
+        with:
+          path: state.enc
+          key: dse-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dse-state-
+
+      - name: Update the data and build the encrypted files
+        timeout-minutes: 14
+        working-directory: engine
+        env:
+          DSE_APP_PASSWORD: ${{ secrets.DSE_APP_PASSWORD }}
+          DSE_GUEST_PASSWORD: ${{ secrets.DSE_GUEST_PASSWORD }}
+        run: |
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/engine.log"
+          trap 'echo "Failed. Last line only, because this log is public:"; tail -n 1 "$LOG"' ERR
+          : > "$LOG"
+          [ -n "$DSE_APP_PASSWORD" ] || { echo "DSE_APP_PASSWORD secret is missing" > "$LOG"; false; }
+          fresh=1
+          if [ -s ../state.enc ] && openssl enc -d -aes-256-cbc -pbkdf2 -pass env:DSE_APP_PASSWORD -in ../state.enc -out "$RUNNER_TEMP/state.tar" 2>> "$LOG"; then
+            tar -xf "$RUNNER_TEMP/state.tar" && fresh=0
+          fi
+          rm -f ../state.enc "$RUNNER_TEMP/state.tar"
+          [ -f data/best3_journal.json ] || cp data/seed/best3_journal.json data/
+          python -m dsedesk.update >> "$LOG" 2>&1
+          if [ "$fresh" = 1 ] && [ -f ../pub/data/bundle.json ]; then
+            python -m dsedesk.restore_state ../pub/data >> "$LOG" 2>&1
+            tail -n 1 "$LOG"
+          fi
+          python -m dsedesk.export_static ../pub/data --stocks auto >> "$LOG" 2>&1
+          tail -n 1 "$LOG"
+          python -c "import sqlite3; sqlite3.connect('data/dse.sqlite').execute('PRAGMA wal_checkpoint(TRUNCATE)')"
+          tar -cf "$RUNNER_TEMP/state.tar" data/dse.sqlite data/cache data/models data/best3_journal.json
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DSE_APP_PASSWORD -in "$RUNNER_TEMP/state.tar" -out ../state.enc
+
+      - name: Save the state for the next run (encrypted)
+        uses: actions/cache/save@v4
+        with:
+          path: state.enc
+          key: dse-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish (one data commit on top of the last workflow change, older data not kept)
+        working-directory: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          base=$(git log -1 --format=%H -- .github)
+          test -n "$base"
+          git config user.name "dse-bot"
+          git config user.email "dse-bot@users.noreply.github.com"
+          git reset -q --soft "$base"
+          git add -A
+          git commit -q -m "Data $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f origin HEAD:main
+          # a push made with the workflow's own token may not start a Pages build by itself
+          gh api -X POST "repos/${{ github.repository }}/pages/builds" --silent || echo "Pages build request not accepted"
